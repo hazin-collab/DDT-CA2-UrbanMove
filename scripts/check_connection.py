@@ -20,11 +20,20 @@ accounts = web3.eth.accounts
 
 print("Available accounts:", len(accounts))
 
-# Display balances for the first three test accounts
-for index, account in enumerate(accounts[:3]):
+# Define the test account roles for UrbanMove
+roles = ["Deployer", "Passenger", "Driver", "Unauthorised User"]
+
+# Verify that sufficient test accounts are available
+if len(accounts) < len(roles):
+    raise SystemExit("ERROR: At least four accounts are required.")
+
+# Display each test account and its current balance
+for index, role in enumerate(roles):
+    account = accounts[index]
+
     balance_wei = web3.eth.get_balance(account)
     balance_eth = web3.from_wei(balance_wei, "ether")
 
-    print(f"\nAccount {index + 1}")
+    print(f"\nAccount {index + 1} - {role}")
     print("Address:", account)
     print("Balance:", balance_eth, "ETH")
