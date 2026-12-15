@@ -2,8 +2,8 @@
 pragma solidity 0.8.34;
 
 /// @title UrbanMove Taxi Booking Smart Contract
-/// @notice Tracks taxi bookings, cancellation, disputes and fare credits.
-/// @dev Step 4.8 only. Expiry handling and ETH transfers are pending. Do not fund.
+/// @notice Holds each taxi fare until settlement, then pays the recorded beneficiary.
+/// @dev Academic prototype for local Ganache test ETH only.
 contract UrbanMove {
     enum BookingStatus {
         Requested,
@@ -29,6 +29,8 @@ contract UrbanMove {
     uint256 public bookingCount;
     address public immutable reviewer;
 
+    bool private payoutInProgress;
+
     // Short deadlines for local demonstrations.
     uint256 public constant ACCEPTANCE_TIMEOUT = 5 minutes;
     uint256 public constant PICKUP_TIMEOUT = 5 minutes;
@@ -51,6 +53,11 @@ contract UrbanMove {
     error DisputeUnavailable(BookingStatus actual);
     error InvalidBookingStatus(BookingStatus expected, BookingStatus actual);
     error DeadlineExpired(uint256 deadline);
+
+    error DeadlineNotReached(uint256 deadline);
+    error AlreadyPaid(uint256 bookingId);
+    error PayoutReentered();
+    error TransferFailed(uint256 bookingId);
 
     event BookingCreated(
         uint256 indexed bookingId,
@@ -100,12 +107,34 @@ contract UrbanMove {
         uint256 fareWei
     );
 
+    event BookingExpired(
+        uint256 indexed bookingId,
+        BookingStatus expiredStatus,
+        uint256 deadline
+    );
+
+    event FarePaid(
+        uint256 indexed bookingId,
+        address indexed beneficiary,
+        uint256 fareWei
+    );
+
     constructor(address reviewerAddress) {
         if (reviewerAddress == address(0) || reviewerAddress == msg.sender) {
             revert InvalidReviewer();
         }
 
         reviewer = reviewerAddress;
+    }
+
+    // A receiving contract cannot trigger another payout during a transfer.
+    modifier nonReentrantPayout() {
+        if (payoutInProgress) {
+            revert PayoutReentered();
+        }
+        payoutInProgress = true;
+        _;
+        payoutInProgress = false;
     }
 
     // An unused mapping entry would otherwise appear to be a Requested booking.
@@ -308,6 +337,7 @@ contract UrbanMove {
     }
 
     /// @notice The reviewer awards the disputed fare to one of the recorded parties.
+    /// @param bookingId Identifier of the disputed booking.
     /// @param awardDriver True credits the driver. False credits the passenger.
     function resolveDispute(uint256 bookingId, bool awardDriver)
         external
@@ -318,6 +348,51 @@ contract UrbanMove {
     {
         emit DisputeResolved(bookingId, msg.sender, awardDriver);
         _settle(bookingId, awardDriver);
+    }
+
+    /// @notice Anyone can apply the deadline rule. The caller cannot choose the payee.
+    /// @dev At the deadline the normal action window closes and expiry becomes valid.
+    function finaliseExpired(uint256 bookingId) external bookingExists(bookingId) {
+        Booking storage booking = bookings[bookingId];
+        BookingStatus expiredStatus = booking.status;
+
+        if (expiredStatus == BookingStatus.Settled) {
+            revert AlreadySettled();
+        }
+        if (block.timestamp < booking.deadline) {
+            revert DeadlineNotReached(booking.deadline);
+        }
+
+        // Only an unchallenged completion report credits the driver on expiry.
+        // Requested, Accepted, InProgress and Disputed default to the passenger.
+        bool awardDriver = expiredStatus == BookingStatus.AwaitingReview;
+        emit BookingExpired(bookingId, expiredStatus, booking.deadline);
+        _settle(bookingId, awardDriver);
+    }
+
+    /// @notice Send one settled fare to its fixed beneficiary. Anyone can trigger it.
+    /// @dev A failed transfer reverts the paid flag and lock, allowing a later retry.
+    function payOut(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        inStatus(bookingId, BookingStatus.Settled)
+        nonReentrantPayout
+    {
+        Booking storage booking = bookings[bookingId];
+        if (booking.paid) {
+            revert AlreadyPaid(bookingId);
+        }
+
+        address payable recipient = payable(booking.beneficiary);
+        uint256 amount = booking.fareWei;
+        booking.paid = true;
+
+        (bool success, ) = recipient.call{value: amount}("");
+        if (!success) {
+            revert TransferFailed(bookingId);
+        }
+
+        emit FarePaid(bookingId, recipient, amount);
     }
 
     /// @dev Only the two recorded parties can be credited. Callers check authorisation.
@@ -334,6 +409,11 @@ contract UrbanMove {
 
         // Leave paid false until the beneficiary actually receives the fare.
         emit FareCredited(bookingId, booking.beneficiary, booking.fareWei);
+    }
+
+    /// @notice Total Wei held, including settled fares awaiting payout.
+    function getContractBalance() external view returns (uint256) {
+        return address(this).balance;
     }
 
     /// @notice Returns a copy of an existing booking.
