@@ -2,8 +2,8 @@
 pragma solidity 0.8.34;
 
 /// @title UrbanMove Taxi Booking Smart Contract
-/// @notice Handles funded bookings, driver acceptance and passenger pickup confirmation.
-/// @dev Step 4.6 only. Refunds and payouts are not implemented. Do not fund this version.
+/// @notice Tracks a funded booking through passenger confirmation and fare credit.
+/// @dev Step 4.7 only. No refunds or ETH payouts yet. Do not fund this version.
 contract UrbanMove {
     enum BookingStatus {
         Requested,
@@ -33,6 +33,7 @@ contract UrbanMove {
     uint256 public constant ACCEPTANCE_TIMEOUT = 5 minutes;
     uint256 public constant PICKUP_TIMEOUT = 5 minutes;
     uint256 public constant JOURNEY_TIMEOUT = 10 minutes;
+    uint256 public constant REVIEW_TIMEOUT = 5 minutes;
 
     error InvalidReviewer();
     error UnknownBooking(uint256 bookingId);
@@ -40,6 +41,7 @@ contract UrbanMove {
     error InvalidFare();
     error IncorrectDeposit(uint256 expected, uint256 received);
     error ReviewerCannotParticipate();
+    error AlreadySettled();
     error NotAssignedDriver();
     error NotPassenger();
     error InvalidBookingStatus(BookingStatus expected, BookingStatus actual);
@@ -63,6 +65,20 @@ contract UrbanMove {
         uint256 indexed bookingId,
         address indexed passenger,
         uint256 journeyDeadline
+    );
+
+    event CompletionReported(
+        uint256 indexed bookingId,
+        address indexed driver,
+        uint256 reviewDeadline
+    );
+
+    event CompletionConfirmed(uint256 indexed bookingId, address indexed passenger);
+
+    event FareCredited(
+        uint256 indexed bookingId,
+        address indexed beneficiary,
+        uint256 fareWei
     );
 
     constructor(address reviewerAddress) {
@@ -185,6 +201,51 @@ contract UrbanMove {
         booking.deadline = block.timestamp + JOURNEY_TIMEOUT;
 
         emit JourneyStarted(bookingId, msg.sender, booking.deadline);
+    }
+
+    /// @notice The assigned driver reports completion and opens the review window.
+    function reportCompletion(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyDriver(bookingId)
+        inStatus(bookingId, BookingStatus.InProgress)
+        beforeDeadline(bookingId)
+    {
+        Booking storage booking = bookings[bookingId];
+
+        booking.status = BookingStatus.AwaitingReview;
+        booking.deadline = block.timestamp + REVIEW_TIMEOUT;
+
+        emit CompletionReported(bookingId, msg.sender, booking.deadline);
+    }
+
+    /// @notice The passenger confirms completion and awards the fare to the driver.
+    /// @dev This records an entitlement. The ETH transfer is a separate step.
+    function confirmCompletion(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyPassenger(bookingId)
+        inStatus(bookingId, BookingStatus.AwaitingReview)
+        beforeDeadline(bookingId)
+    {
+        emit CompletionConfirmed(bookingId, msg.sender);
+        _settle({bookingId: bookingId, awardDriver: true});
+    }
+
+    /// @dev Only the two recorded parties can be credited. Callers check authorisation.
+    function _settle(uint256 bookingId, bool awardDriver) private {
+        Booking storage booking = bookings[bookingId];
+
+        if (booking.status == BookingStatus.Settled) {
+            revert AlreadySettled();
+        }
+
+        booking.beneficiary = awardDriver ? booking.driver : booking.passenger;
+        booking.status = BookingStatus.Settled;
+        booking.deadline = 0;
+
+        // Leave paid false until the beneficiary actually receives the fare.
+        emit FareCredited(bookingId, booking.beneficiary, booking.fareWei);
     }
 
     /// @notice Returns a copy of an existing booking.
