@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.34;
 
-/// @title UrbanMove taxi booking prototype
-/// @notice Step 4.4 defines the booking record and reviewer. No fares are accepted yet.
+/// @title UrbanMove Taxi Booking Smart Contract
+/// @notice Handles funded bookings, driver acceptance and passenger pickup confirmation.
+/// @dev Step 4.6 only. Refunds and payouts are not implemented. Do not fund this version.
 contract UrbanMove {
-
     enum BookingStatus {
         Requested,
         Accepted,
@@ -24,110 +24,177 @@ contract UrbanMove {
         bool paid;
     }
 
-    // The mapping key is the booking ID. Valid IDs will start at 1.
+    // Booking IDs start at 1. Zero is reserved for invalid references.
     mapping(uint256 => Booking) private bookings;
-
     uint256 public bookingCount;
-
     address public immutable reviewer;
 
-    // Short acceptance window for local demonstration
+    // Short deadlines for local demonstrations.
     uint256 public constant ACCEPTANCE_TIMEOUT = 5 minutes;
+    uint256 public constant PICKUP_TIMEOUT = 5 minutes;
+    uint256 public constant JOURNEY_TIMEOUT = 10 minutes;
 
     error InvalidReviewer();
     error UnknownBooking(uint256 bookingId);
-
     error InvalidDriver();
     error InvalidFare();
     error IncorrectDeposit(uint256 expected, uint256 received);
     error ReviewerCannotParticipate();
+    error NotAssignedDriver();
+    error NotPassenger();
+    error InvalidBookingStatus(BookingStatus expected, BookingStatus actual);
+    error DeadlineExpired(uint256 deadline);
 
-    // Records a successfully created and funded booking
     event BookingCreated(
-    uint256 indexed bookingId,
-    address indexed passenger,
-    address indexed driver,
-    uint256 fareWei,
-    uint256 deadline
+        uint256 indexed bookingId,
+        address indexed passenger,
+        address indexed driver,
+        uint256 fareWei,
+        uint256 deadline
+    );
+
+    event BookingAccepted(
+        uint256 indexed bookingId,
+        address indexed driver,
+        uint256 pickupDeadline
+    );
+
+    event JourneyStarted(
+        uint256 indexed bookingId,
+        address indexed passenger,
+        uint256 journeyDeadline
     );
 
     constructor(address reviewerAddress) {
-
-        if (reviewerAddress == address(0) ||
-            reviewerAddress == msg.sender) {
+        if (reviewerAddress == address(0) || reviewerAddress == msg.sender) {
             revert InvalidReviewer();
         }
 
         reviewer = reviewerAddress;
     }
 
-
-    /// @notice Creates a funded taxi booking.
-    /// @param driver Address of the intended taxi driver.
-    /// @param fareWei Proposed fare denominated in Wei.
-    /// @return bookingId Unique identifier for the booking.
-    function createBooking(
-    address driver,
-    uint256 fareWei
-    ) external payable returns (uint256 bookingId) {
-
-    // Prevent the reviewer from participating in a booking
-    if (msg.sender == reviewer || driver == reviewer) {
-        revert ReviewerCannotParticipate();
-    }
-
-    // Validate the assigned driver
-    if (driver == address(0) || driver == msg.sender) {
-        revert InvalidDriver();
-    }
-
-    // Reject a zero-value fare
-    if (fareWei == 0) {
-        revert InvalidFare();
-    }
-
-    // Require the exact proposed fare
-    if (msg.value != fareWei) {
-        revert IncorrectDeposit(fareWei, msg.value);
-    }
-
-    // Generate a unique booking identifier
-    bookingId = ++bookingCount;
-
-    // Calculate the acceptance deadline
-    uint256 deadline = block.timestamp + ACCEPTANCE_TIMEOUT;
-
-    // Store the funded booking
-    bookings[bookingId] = Booking({
-        passenger: msg.sender,
-        driver: driver,
-        fareWei: fareWei,
-        status: BookingStatus.Requested,
-        deadline: deadline,
-        beneficiary: address(0),
-        paid: false
-    });
-
-    // Record the successful booking
-    emit BookingCreated(
-        bookingId,
-        msg.sender,
-        driver,
-        fareWei,
-        deadline
-    );
-    }
-
-    /// @notice An unused mapping entry would otherwise look like a Requested booking.
-    function getBooking(uint256 bookingId)
-        external
-        view
-        returns (Booking memory)
-    {
+    // An unused mapping entry would otherwise appear to be a Requested booking.
+    modifier bookingExists(uint256 bookingId) {
         if (bookingId == 0 || bookingId > bookingCount) {
             revert UnknownBooking(bookingId);
         }
+        _;
+    }
 
+    modifier onlyDriver(uint256 bookingId) {
+        if (msg.sender != bookings[bookingId].driver) {
+            revert NotAssignedDriver();
+        }
+        _;
+    }
+
+    modifier onlyPassenger(uint256 bookingId) {
+        if (msg.sender != bookings[bookingId].passenger) {
+            revert NotPassenger();
+        }
+        _;
+    }
+
+    modifier inStatus(uint256 bookingId, BookingStatus expected) {
+        BookingStatus actual = bookings[bookingId].status;
+
+        if (actual != expected) {
+            revert InvalidBookingStatus(expected, actual);
+        }
+        _;
+    }
+
+    modifier beforeDeadline(uint256 bookingId) {
+        uint256 deadline = bookings[bookingId].deadline;
+
+        if (block.timestamp >= deadline) {
+            revert DeadlineExpired(deadline);
+        }
+        _;
+    }
+
+    /// @notice Creates a booking funded by the passenger.
+    /// @param driver Address of the intended taxi driver.
+    /// @param fareWei Proposed fare in Wei, which must match the attached payment.
+    /// @return bookingId Unique identifier for the booking.
+    function createBooking(
+        address driver,
+        uint256 fareWei
+    ) external payable returns (uint256 bookingId) {
+        if (msg.sender == reviewer || driver == reviewer) {
+            revert ReviewerCannotParticipate();
+        }
+
+        if (driver == address(0) || driver == msg.sender) {
+            revert InvalidDriver();
+        }
+
+        if (fareWei == 0) {
+            revert InvalidFare();
+        }
+
+        if (msg.value != fareWei) {
+            revert IncorrectDeposit(fareWei, msg.value);
+        }
+
+        bookingId = ++bookingCount;
+        uint256 deadline = block.timestamp + ACCEPTANCE_TIMEOUT;
+
+        bookings[bookingId] = Booking({
+            passenger: msg.sender,
+            driver: driver,
+            fareWei: fareWei,
+            status: BookingStatus.Requested,
+            deadline: deadline,
+            beneficiary: address(0),
+            paid: false
+        });
+
+        emit BookingCreated(bookingId, msg.sender, driver, fareWei, deadline);
+    }
+
+    /// @notice Allows the assigned driver to accept the proposed fare.
+    /// @param bookingId Identifier of the requested booking.
+    function acceptBooking(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyDriver(bookingId)
+        inStatus(bookingId, BookingStatus.Requested)
+        beforeDeadline(bookingId)
+    {
+        Booking storage booking = bookings[bookingId];
+
+        booking.status = BookingStatus.Accepted;
+        booking.deadline = block.timestamp + PICKUP_TIMEOUT;
+
+        emit BookingAccepted(bookingId, msg.sender, booking.deadline);
+    }
+
+    /// @notice Allows the passenger to confirm pickup and start the journey.
+    /// @param bookingId Identifier of the accepted booking.
+    function startJourney(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyPassenger(bookingId)
+        inStatus(bookingId, BookingStatus.Accepted)
+        beforeDeadline(bookingId)
+    {
+        Booking storage booking = bookings[bookingId];
+
+        booking.status = BookingStatus.InProgress;
+        booking.deadline = block.timestamp + JOURNEY_TIMEOUT;
+
+        emit JourneyStarted(bookingId, msg.sender, booking.deadline);
+    }
+
+    /// @notice Returns a copy of an existing booking.
+    /// @param bookingId Identifier of the booking.
+    function getBooking(uint256 bookingId)
+        external
+        view
+        bookingExists(bookingId)
+        returns (Booking memory)
+    {
         return bookings[bookingId];
     }
 }
