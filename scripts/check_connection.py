@@ -21,11 +21,21 @@ accounts = web3.eth.accounts
 print("Available accounts:", len(accounts))
 
 # Define the test account roles for UrbanMove
-roles = ["Deployer", "Passenger", "Driver", "Unauthorised User"]
+# Blockchain participants used for contract testing
+roles = [
+    "Deployer",
+    "Passenger",
+    "Driver",
+    "Unauthorised User",
+    "Reviewer"
+]
 
 # Verify that sufficient test accounts are available
+# Ensure sufficient accounts exist for all testing roles
 if len(accounts) < len(roles):
-    raise SystemExit("ERROR: At least four accounts are required.")
+    raise SystemExit(
+        f"ERROR: At least {len(roles)} accounts are required."
+    )
 
 # Display each test account and its current balance
 for index, role in enumerate(roles):
