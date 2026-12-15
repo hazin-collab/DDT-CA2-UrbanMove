@@ -2,8 +2,8 @@
 pragma solidity 0.8.34;
 
 /// @title UrbanMove Taxi Booking Smart Contract
-/// @notice Tracks a funded booking through passenger confirmation and fare credit.
-/// @dev Step 4.7 only. No refunds or ETH payouts yet. Do not fund this version.
+/// @notice Tracks taxi bookings, cancellation, disputes and fare credits.
+/// @dev Step 4.8 only. Expiry handling and ETH transfers are pending. Do not fund.
 contract UrbanMove {
     enum BookingStatus {
         Requested,
@@ -34,6 +34,7 @@ contract UrbanMove {
     uint256 public constant PICKUP_TIMEOUT = 5 minutes;
     uint256 public constant JOURNEY_TIMEOUT = 10 minutes;
     uint256 public constant REVIEW_TIMEOUT = 5 minutes;
+    uint256 public constant DISPUTE_TIMEOUT = 10 minutes;
 
     error InvalidReviewer();
     error UnknownBooking(uint256 bookingId);
@@ -44,6 +45,10 @@ contract UrbanMove {
     error AlreadySettled();
     error NotAssignedDriver();
     error NotPassenger();
+    error NotParticipant();
+    error NotReviewer();
+    error CancellationUnavailable(BookingStatus actual);
+    error DisputeUnavailable(BookingStatus actual);
     error InvalidBookingStatus(BookingStatus expected, BookingStatus actual);
     error DeadlineExpired(uint256 deadline);
 
@@ -74,6 +79,20 @@ contract UrbanMove {
     );
 
     event CompletionConfirmed(uint256 indexed bookingId, address indexed passenger);
+
+    event BookingCancelled(uint256 indexed bookingId, address indexed cancelledBy);
+
+    event DisputeOpened(
+        uint256 indexed bookingId,
+        address indexed passenger,
+        uint256 decisionDeadline
+    );
+
+    event DisputeResolved(
+        uint256 indexed bookingId,
+        address indexed decidedBy,
+        bool awardDriver
+    );
 
     event FareCredited(
         uint256 indexed bookingId,
@@ -111,6 +130,21 @@ contract UrbanMove {
         _;
     }
 
+    modifier onlyParticipant(uint256 bookingId) {
+        Booking storage booking = bookings[bookingId];
+        if (msg.sender != booking.passenger && msg.sender != booking.driver) {
+            revert NotParticipant();
+        }
+        _;
+    }
+
+    modifier onlyReviewer() {
+        if (msg.sender != reviewer) {
+            revert NotReviewer();
+        }
+        _;
+    }
+
     modifier inStatus(uint256 bookingId, BookingStatus expected) {
         BookingStatus actual = bookings[bookingId].status;
 
@@ -123,6 +157,9 @@ contract UrbanMove {
     modifier beforeDeadline(uint256 bookingId) {
         uint256 deadline = bookings[bookingId].deadline;
 
+        if (bookings[bookingId].status == BookingStatus.Settled) {
+            revert AlreadySettled();
+        }
         if (block.timestamp >= deadline) {
             revert DeadlineExpired(deadline);
         }
@@ -230,6 +267,57 @@ contract UrbanMove {
     {
         emit CompletionConfirmed(bookingId, msg.sender);
         _settle({bookingId: bookingId, awardDriver: true});
+    }
+
+    /// @notice Either party may cancel before pickup. The passenger gets the full credit.
+    function cancelBooking(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyParticipant(bookingId)
+        beforeDeadline(bookingId)
+    {
+        BookingStatus status = bookings[bookingId].status;
+        if (status != BookingStatus.Requested && status != BookingStatus.Accepted) {
+            revert CancellationUnavailable(status);
+        }
+
+        emit BookingCancelled(bookingId, msg.sender);
+        _settle({bookingId: bookingId, awardDriver: false});
+    }
+
+    /// @notice The passenger may dispute an active journey or a completion claim.
+    /// @dev Keep sensitive evidence off-chain. A dispute replaces the previous deadline.
+    function openDispute(uint256 bookingId)
+        external
+        bookingExists(bookingId)
+        onlyPassenger(bookingId)
+        beforeDeadline(bookingId)
+    {
+        Booking storage booking = bookings[bookingId];
+        if (
+            booking.status != BookingStatus.InProgress &&
+            booking.status != BookingStatus.AwaitingReview
+        ) {
+            revert DisputeUnavailable(booking.status);
+        }
+
+        booking.status = BookingStatus.Disputed;
+        booking.deadline = block.timestamp + DISPUTE_TIMEOUT;
+
+        emit DisputeOpened(bookingId, msg.sender, booking.deadline);
+    }
+
+    /// @notice The reviewer awards the disputed fare to one of the recorded parties.
+    /// @param awardDriver True credits the driver. False credits the passenger.
+    function resolveDispute(uint256 bookingId, bool awardDriver)
+        external
+        bookingExists(bookingId)
+        onlyReviewer
+        inStatus(bookingId, BookingStatus.Disputed)
+        beforeDeadline(bookingId)
+    {
+        emit DisputeResolved(bookingId, msg.sender, awardDriver);
+        _settle(bookingId, awardDriver);
     }
 
     /// @dev Only the two recorded parties can be credited. Callers check authorisation.
